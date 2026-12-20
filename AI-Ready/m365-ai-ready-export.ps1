@@ -6,11 +6,20 @@
     Connects to Microsoft Graph and any available Microsoft 365 services,
     collects tenant configuration and posture signals, records collector
     failures as partial or unavailable data, and writes one ordered JSON report.
-    The default sign-in is delegated device code. Optional certificate
-    parameters acquire an app-only Graph token, or the script reuses an existing
-    Connect-MgGraph session. Tenant configuration is never changed. The report
-    file is written only after ShouldProcess approval. -NonInteractive and
-    -Headless skip the browser, clipboard, prompts, module install, and device code.
+    The default sign-in is delegated device code with the Microsoft public client
+    and https://graph.microsoft.com/.default. Pass -ClientId (or -GraphClientId)
+    for your own app registration to request only the exporter's read permissions.
+    Optional certificate parameters acquire an app-only Graph token, or the script
+    reuses an existing Connect-MgGraph session. Tenant configuration is never
+    changed: Graph calls are GET, and the script does not create, update, or
+    remove tenant objects. The report file is written only after ShouldProcess
+    approval. -NonInteractive and -Headless skip the browser, clipboard, prompts,
+    module install, and device code.
+
+    SharePoint and OneDrive sites are not sampled by default. Without
+    -IncludeSampling the report lists every site returned by Get-PnPTenantSite,
+    including OneDrive personal sites. -IncludeSampling limits that list to
+    -SampleSize. "Sampled site summaries" is not the default behaviour.
 
 .PARAMETER TenantId
     Tenant ID or domain to use for authentication. When omitted, the current
@@ -19,10 +28,19 @@
 
 .PARAMETER OutputPath
     Destination for the consolidated JSON report. Relative paths are resolved
-    from the current location. Parent directories are created when approved.
+    from the current filesystem location. Specify a file, not a directory.
+    Parent directories are created only when the write is approved.
 
 .PARAMETER GraphClientId
-    Entra application client ID used for Microsoft Graph device-code login.
+    Entra application client ID used for Microsoft Graph sign-in. Alias: -ClientId.
+    The default is the Microsoft public client 04b07795-8ddb-461a-bbee-02f9e1bf7b46,
+    which signs in with .default and therefore receives whatever delegated
+    permissions that app already holds in the tenant. Any other client ID is
+    treated as the customer's app registration. Delegated device-code sign-in
+    then requests only the exporter's read permissions, unless -GraphScopes
+    is supplied. App-only certificate sign-in still uses .default, because
+    client credentials cannot request a subset of application permissions;
+    grant only those read permissions on the app registration.
 
 .PARAMETER PnPClientId
     Optional Entra application client ID for PnP.PowerShell authentication.
@@ -45,7 +63,10 @@
     SharePoint admin center URL required by the internal child collection mode.
 
 .PARAMETER IncludeSampling
-    Enables sampling for supported large SharePoint collections.
+    Limits the SharePoint and OneDrive site list to -SampleSize. Without this
+    switch every site returned by Get-PnPTenantSite is listed, including
+    OneDrive personal sites. This is not the default. The site list is not a
+    sample unless this switch is set.
 
 .PARAMETER IncludeDiagnostics
     Includes collector timing details in the JSON report.
@@ -58,6 +79,37 @@
     FailedCollectors is greater than zero, the process exits 3. Without this
     switch that run still exits 0, which is the result existing schedules
     already receive. Exit 2 is unchanged when no section was processed.
+
+.PARAMETER CoreOnly
+    Runs the core collectors and skips the eight advanced collectors
+    (IdentityAccessAdvanced, DataProtectionAdvanced, SharePointExposureAdvanced,
+    TeamsAdvanced, SearchSemanticAdvanced, EndpointAppAdvanced, AdoptionAdvanced,
+    and AppGovernanceAdvanced). Skipped collectors are recorded in
+    Metadata.SkippedCollectors. Summary sections still run.
+
+.PARAMETER IncludeCollector
+    Runs only the named collectors. Names are validated against the real
+    collector sections. -CoreOnly and -ExcludeCollector still skip a name that
+    is also included. Omitted, the script runs every collector that is not
+    excluded. Summary sections always run.
+
+.PARAMETER ExcludeCollector
+    Skips the named collectors. Names are validated against the real collector
+    sections. A skipped collector is recorded in Metadata.SkippedCollectors
+    with the reason it was skipped.
+
+.PARAMETER Anonymize
+    Hashes Metadata.ExecutingAdmin and SharePoint or OneDrive site URLs in the
+    written JSON. OneDrive URLs contain user names, so those hashes use an
+    onedrive-url prefix. Email addresses and SharePoint URLs that appear in
+    other strings, such as error text, are hashed the same way. Tenant name,
+    tenant ID, and default domain are left in place. The hash is a stable
+    SHA-256 prefix, so the same value hashes the same way in later runs.
+
+.PARAMETER SiteCountsOnly
+    Omits per-site SharePoint and OneDrive rows from the written JSON and keeps
+    the aggregate counts. Scoring still uses the collected rows. Combine with
+    -Anonymize when the admin identity should be hashed as well.
 
 .PARAMETER SampleSize
     Maximum number of SharePoint sites to include when sampling is enabled.
@@ -149,6 +201,19 @@
 .EXAMPLE
     .\m365-ai-ready-export.ps1 -IncludeSampling -SampleSize 500 -IncludeDiagnostics -WhatIf
     Collects using a 500-site sample and previews, but does not write, the report.
+    Without -IncludeSampling the site list is the full inventory, not a sample.
+
+.EXAMPLE
+    .\m365-ai-ready-export.ps1 -ClientId 11111111-2222-3333-4444-555555555555 -TenantId contoso.onmicrosoft.com -CoreOnly -Anonymize -SiteCountsOnly
+    Delegated sign-in to the customer's app, requesting only the read permissions.
+    Runs the core collectors, hashes the executing admin and any site URLs, and
+    writes counts instead of per-site rows.
+
+.EXAMPLE
+    $env:GRAPH_CERT_PASSWORD = '<pfx-password>'
+    .\m365-ai-ready-export.ps1 -TenantId contoso.onmicrosoft.com -ClientId 11111111-2222-3333-4444-555555555555 -GraphCertificatePath .\app.pfx -GraphCertificatePasswordEnvironmentVariable GRAPH_CERT_PASSWORD -ExcludeCollector AppGovernanceAdvanced,EndpointAppAdvanced
+    App-only certificate sign-in. The token uses .default, so the app registration
+    should hold only the read application permissions. Two advanced collectors are skipped.
 
 .EXAMPLE
     $env:GRAPH_CERT_PASSWORD = '<pfx-password>'
@@ -170,6 +235,9 @@
     PartialSections, SkippedSections, FailedCollectors, and ExitCode.
 
 .NOTES
+    Change: Validate report destinations before sign-in and skip copying
+    omitted site rows during counts-only exports.
+
     Requires PowerShell 7.0 or later. The default Microsoft Graph sign-in is
     interactive device code. -NonInteractive/-Headless with a certificate, or an
     existing Connect-MgGraph session, runs without a prompt. Optional
@@ -186,6 +254,29 @@
        FailedCollectors is greater than zero.
 
     Change log:
+    - 2026-12-17: Secure Score addressed state uses only the latest
+      controlStateUpdates entry (by updatedDateTime) and Microsoft's state
+      names (Default, Ignored, ThirdParty, Reviewed). A control set back to
+      Default is open again, and Reviewed counts as addressed. completed,
+      riskAccepted, and alternativeMitigation are still treated as addressed.
+    - 2026-12-15: ScriptVersion is 1.5.1. RoleManagement.Read.Directory is
+      satisfied by RoleEligibilitySchedule.Read.Directory together with
+      RoleAssignmentSchedule.Read.Directory, or by RoleManagement.Read.All
+      or RoleManagement.ReadWrite.Directory. Directory.Read.All still covers
+      Group.Read.All and Organization.Read.All. A not-collected field lists
+      MissingGraphPermissions only for a missing Graph consent that field
+      needs. Otherwise that list is empty.
+    - 2026-12-15: ScriptVersion is 1.5. A customer app's delegated
+      sign-in also requests SharePointTenantSettings.Read.All and
+      RoleManagement.Read.Directory. Those cover the SharePoint settings
+      fallback and the PIM eligibility and active-assignment schedule reads.
+    - 2026-12-15: ScriptVersion is 1.4. -ClientId selects the customer's app
+      registration and delegated sign-in requests only the read permission
+      list. -CoreOnly, -IncludeCollector, and -ExcludeCollector select
+      collectors and record skips in Metadata.SkippedCollectors. -Anonymize
+      hashes the executing admin and site URLs. -SiteCountsOnly omits per-site
+      rows. Recommendation text is discussion-oriented. The site list is the
+      full inventory unless -IncludeSampling is set.
     - 2026-11-23: PhishingResistantMfaCoverage is the percent of enabled
       members with a phishing-resistant method. PimSignal reports eligible
       privileged assignments. ScriptVersion is 1.3.
@@ -228,6 +319,9 @@
       members, guests, and admins.
     Documentation:
     https://github.com/directorcia/Office365/wiki/Microsoft-365-AI-Readiness-Export-%E2%80%90-Execution-and-Operations-Guide
+
+.LINK
+    https://github.com/directorcia/Office365/wiki/Microsoft-365-AI-Readiness-Export-%E2%80%90-Execution-and-Operations-Guide
 #>
 
 #requires -Version 7.0
@@ -249,10 +343,12 @@ param(
 
     [Parameter(ParameterSetName = 'Standard')]
     [ValidateNotNullOrEmpty()]
+    [ValidateScript({ -not [string]::IsNullOrWhiteSpace($_) }, ErrorMessage = 'OutputPath must contain a file name.')]
     [string]$OutputPath = ".\AIReadiness_$(Get-Date -Format 'yyyyMMdd_HHmmss').json",
 
     [Parameter(ParameterSetName = 'Standard')]
     [Parameter(ParameterSetName = 'Child')]
+    [Alias('ClientId')]
     [ValidateNotNullOrEmpty()]
     [string]$GraphClientId = '04b07795-8ddb-461a-bbee-02f9e1bf7b46',
 
@@ -288,6 +384,65 @@ param(
 
     [Parameter(ParameterSetName = 'Standard')]
     [switch]$FailOnCollectorError,
+
+    [Parameter(ParameterSetName = 'Standard')]
+    [switch]$CoreOnly,
+
+    [Parameter(ParameterSetName = 'Standard')]
+    [ValidateSet(
+        'Metadata',
+        'Licensing',
+        'Identity',
+        'ConditionalAccess',
+        'DataGovernance',
+        'SharePointOneDrive',
+        'Exchange',
+        'Teams',
+        'SearchIndex',
+        'Apps',
+        'SecureScore',
+        'AdoptionSignals',
+        'IdentityAccessAdvanced',
+        'DataProtectionAdvanced',
+        'SharePointExposureAdvanced',
+        'TeamsAdvanced',
+        'SearchSemanticAdvanced',
+        'EndpointAppAdvanced',
+        'AdoptionAdvanced',
+        'AppGovernanceAdvanced'
+    )]
+    [string[]]$IncludeCollector,
+
+    [Parameter(ParameterSetName = 'Standard')]
+    [ValidateSet(
+        'Metadata',
+        'Licensing',
+        'Identity',
+        'ConditionalAccess',
+        'DataGovernance',
+        'SharePointOneDrive',
+        'Exchange',
+        'Teams',
+        'SearchIndex',
+        'Apps',
+        'SecureScore',
+        'AdoptionSignals',
+        'IdentityAccessAdvanced',
+        'DataProtectionAdvanced',
+        'SharePointExposureAdvanced',
+        'TeamsAdvanced',
+        'SearchSemanticAdvanced',
+        'EndpointAppAdvanced',
+        'AdoptionAdvanced',
+        'AppGovernanceAdvanced'
+    )]
+    [string[]]$ExcludeCollector,
+
+    [Parameter(ParameterSetName = 'Standard')]
+    [switch]$Anonymize,
+
+    [Parameter(ParameterSetName = 'Standard')]
+    [switch]$SiteCountsOnly,
 
     [Parameter(ParameterSetName = 'Standard')]
     [Parameter(ParameterSetName = 'Child')]
@@ -386,12 +541,28 @@ function Write-Reassurance {
 function Resolve-OutputFilePath {
     param([Parameter(Mandatory)][string]$Path)
 
-    $currentLocation = (Get-Location).Path
-    $resolvedPath = if ([System.IO.Path]::IsPathRooted($Path)) {
-        [System.IO.Path]::GetFullPath($Path)
+    $provider = $drive = $null
+    try {
+        # Resolve relative paths against the PowerShell location, not the process working directory.
+        $resolvedPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
+            $Path, [ref]$provider, [ref]$drive
+        )
     }
-    else {
-        [System.IO.Path]::GetFullPath((Join-Path -Path $currentLocation -ChildPath $Path))
+    catch {
+        throw "Cannot resolve OutputPath '$Path'. Check the drive and path. $($_.Exception.Message)"
+    }
+    if ($provider.Name -ne 'FileSystem' -or $Path -match '[\\/]$' -or [System.IO.Directory]::Exists($resolvedPath)) {
+        throw "OutputPath '$Path' must name a filesystem file, not a directory or another provider."
+    }
+    if ([System.IO.Path]::GetFileName($resolvedPath).IndexOfAny([System.IO.Path]::GetInvalidFileNameChars()) -ge 0) {
+        throw "OutputPath '$Path' contains invalid filename characters. Choose a valid report name."
+    }
+    $parent = [System.IO.Path]::GetDirectoryName($resolvedPath)
+    while ($parent -and -not [System.IO.Directory]::Exists($parent)) {
+        if ([System.IO.File]::Exists($parent)) {
+            throw "Cannot create OutputPath '$Path': '$parent' is a file. Choose a different parent directory."
+        }
+        $parent = [System.IO.Path]::GetDirectoryName($parent)
     }
 
     return $resolvedPath
@@ -920,7 +1091,7 @@ function Test-SectionCollected {
 
     if (Test-HashtableKey -InputObject $SectionData -Key 'Status') {
         $status = [string](Get-ObjectPropertyValue -InputObject $SectionData -Name 'Status' -Default '')
-        if ($status -like 'not collected*') { return $false }
+        if ($status -like 'not collected*' -or $status -eq 'skipped') { return $false }
     }
 
     return $true
@@ -1090,6 +1261,14 @@ function Get-ScriptStringParameter {
     return [string]$variable.Value
 }
 
+function Test-ScriptSwitch {
+    param([Parameter(Mandatory)][string]$Name)
+
+    $variable = Get-Variable -Name $Name -Scope Script -ErrorAction SilentlyContinue
+    if ($null -eq $variable -or $null -eq $variable.Value) { return $false }
+    return [bool]$variable.Value
+}
+
 function ConvertTo-CollectedInt {
     param([AllowNull()][object]$Value)
 
@@ -1097,7 +1276,7 @@ function ConvertTo-CollectedInt {
     return (Get-IntValue -Value $Value -Default 0)
 }
 
-function Test-GraphPermissionSatisfied {
+function Test-GraphPermissionNameSatisfied {
     param(
         [string]$GrantedPermission,
         [string]$RequiredPermission
@@ -1108,11 +1287,24 @@ function Test-GraphPermissionSatisfied {
     if ([string]::IsNullOrWhiteSpace($granted) -or [string]::IsNullOrWhiteSpace($required)) { return $false }
     if ($granted -eq $required) { return $true }
 
-    # *.ReadWrite.All satisfies the same resource's *.Read.All.
-    if ($required -match '^(?<prefix>.+)\.read\.all$' -and $granted -eq ($Matches.prefix + '.readwrite.all')) {
+    # Resource.ReadWrite.<suffix> satisfies Resource.Read.<suffix>.
+    # RoleManagement.ReadWrite.Directory therefore covers RoleManagement.Read.Directory.
+    if ($required -match '^(?<prefix>.+)\.read\.(?<suffix>[^.]+)$') {
+        $readWriteName = $Matches.prefix + '.readwrite.' + $Matches.suffix
+        if ($granted -eq $readWriteName) { return $true }
+    }
+
+    # RoleManagement.Read.All is the broader role-management read. Directory.Read.All
+    # does not cover RoleManagement.Read.Directory or the PIM schedule calls.
+    if ($required -eq 'rolemanagement.read.directory' -and $granted -in @(
+            'rolemanagement.read.all',
+            'rolemanagement.readwrite.all'
+        )) {
         return $true
     }
 
+    # Directory.Read.All covers these narrower directory reads, including
+    # Group.Read.All and Organization.Read.All when the token does not name them.
     $directoryReadSatisfies = @(
         'organization.read.all',
         'group.read.all',
@@ -1122,6 +1314,60 @@ function Test-GraphPermissionSatisfied {
     )
     if ($required -in $directoryReadSatisfies -and ($granted -eq 'directory.read.all' -or $granted -eq 'directory.readwrite.all')) {
         return $true
+    }
+
+    return $false
+}
+
+function Test-GraphPermissionSatisfied {
+    param(
+        [string]$GrantedPermission,
+        [string]$RequiredPermission,
+        [string[]]$GrantedPermissionSet
+    )
+
+    $required = ConvertTo-NormalizedGraphPermissionName -Value $RequiredPermission
+    if ([string]::IsNullOrWhiteSpace($required)) { return $false }
+
+    $grantedNames = [System.Collections.Generic.List[string]]::new()
+    $candidates = [System.Collections.Generic.List[string]]::new()
+    if (-not [string]::IsNullOrWhiteSpace($GrantedPermission)) {
+        $candidates.Add($GrantedPermission)
+    }
+    foreach ($extra in @($GrantedPermissionSet)) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$extra)) {
+            $candidates.Add([string]$extra)
+        }
+    }
+    foreach ($candidate in $candidates) {
+        $normalized = ConvertTo-NormalizedGraphPermissionName -Value $candidate
+        if ([string]::IsNullOrWhiteSpace($normalized)) { continue }
+        if (-not $grantedNames.Contains($normalized)) { $grantedNames.Add($normalized) }
+    }
+    if ($grantedNames.Count -eq 0) { return $false }
+
+    foreach ($grantedName in $grantedNames) {
+        if (Test-GraphPermissionNameSatisfied -GrantedPermission $grantedName -RequiredPermission $required) {
+            return $true
+        }
+    }
+
+    # The script asks for RoleManagement.Read.Directory because that one read
+    # permission covers both PIM schedule calls. An app-only token that was
+    # granted the two narrower schedule reads instead has the same coverage.
+    # Either schedule permission alone does not.
+    if ($required -eq 'rolemanagement.read.directory') {
+        $eligibilityGranted = $false
+        $assignmentGranted = $false
+        foreach ($grantedName in $grantedNames) {
+            if (Test-GraphPermissionNameSatisfied -GrantedPermission $grantedName -RequiredPermission 'roleeligibilityschedule.read.directory') {
+                $eligibilityGranted = $true
+            }
+            if (Test-GraphPermissionNameSatisfied -GrantedPermission $grantedName -RequiredPermission 'roleassignmentschedule.read.directory') {
+                $assignmentGranted = $true
+            }
+        }
+        if ($eligibilityGranted -and $assignmentGranted) { return $true }
     }
 
     return $false
@@ -1514,23 +1760,90 @@ function Get-CopilotSummaryActiveUserCount {
     return $null
 }
 
+function ConvertTo-SecureScoreUtcDateTimeOffset {
+    # Same parsing as Analysis/Secure Score/o365-secure-score-extract.ps1 (ConvertTo-UtcDateTimeOffset).
+    # Parses ISO strings, DateTime and DateTimeOffset values. Returns $null when the value is empty or unparseable.
+    param([AllowNull()][object]$Value)
+
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [System.DateTimeOffset]) { return $Value.ToUniversalTime() }
+    if ($Value -is [datetime]) {
+        $dateValue = $Value
+        if ($dateValue.Kind -eq [System.DateTimeKind]::Unspecified) {
+            $dateValue = [datetime]::SpecifyKind($dateValue, [System.DateTimeKind]::Utc)
+        }
+        return ([System.DateTimeOffset]$dateValue).ToUniversalTime()
+    }
+
+    $text = ([string]$Value).Trim()
+    if ($text.Length -eq 0) { return $null }
+    $parsed = [System.DateTimeOffset]::MinValue
+    $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+    if ([System.DateTimeOffset]::TryParse($text, [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$parsed)) {
+        return $parsed
+    }
+    return $null
+}
+
+function ConvertTo-ControlStateKey {
+    # Case-, spacing- and punctuation-insensitive key: 'Third Party', 'third-party' and 'ThirdParty' all map to 'thirdparty'.
+    param([AllowNull()][object]$State)
+
+    if ($null -eq $State) { return '' }
+    return (([string]$State).Trim().ToLowerInvariant() -replace '[^a-z0-9]', '')
+}
+
+function Get-SecureScoreControlLatestState {
+    # Same rule as Analysis/Secure Score/o365-secure-score-extract.ps1: returns the newest
+    # controlStateUpdates entry (by updatedDateTime; later array position breaks ties and orders
+    # entries that have no timestamp). Graph keeps the whole history, so older entries must not count.
+    param([AllowNull()][object]$Control)
+
+    $updates = Get-ObjectPropertyValue -InputObject $Control -Name 'controlStateUpdates' -Default $null
+    $latestState = $null
+    $latestStamp = $null
+    if ($null -ne $updates -and $updates -isnot [string]) {
+        $bestDate = [System.DateTimeOffset]::MinValue
+        $bestIndex = -1
+        $index = -1
+        foreach ($update in @($updates)) {
+            $index++
+            if ($null -eq $update) { continue }
+            $updateState = [string](Get-ObjectPropertyValue -InputObject $update -Name 'state' -Default '')
+            if ([string]::IsNullOrWhiteSpace($updateState)) { continue }
+            $rawStamp = Get-ObjectPropertyValue -InputObject $update -Name 'updatedDateTime' -Default $null
+            $stamp = ConvertTo-SecureScoreUtcDateTimeOffset -Value $rawStamp
+            $candidateDate = if ($null -ne $stamp) { $stamp } else { [System.DateTimeOffset]::MinValue }
+            if ($bestIndex -lt 0 -or $candidateDate -ge $bestDate) {
+                $bestDate = $candidateDate
+                $bestIndex = $index
+                $latestState = $updateState.Trim()
+                $latestStamp = if ($null -ne $rawStamp) { [string]$rawStamp } else { $null }
+            }
+        }
+    }
+
+    return [pscustomobject]@{
+        State           = $latestState
+        UpdatedDateTime = $latestStamp
+    }
+}
+
 function Get-SecureScoreAddressedState {
-    # Same states as Analysis/Secure Score/o365-secure-score-extract.ps1.
-    # A profile is addressed when any controlStateUpdates entry uses one of them.
+    # Same rule as Analysis/Secure Score/o365-secure-score-extract.ps1: only the latest
+    # controlStateUpdates entry counts. It is addressed when its state (compared with
+    # ConvertTo-ControlStateKey) is in AddressedStates; Default, or no state, is open, so a
+    # control set to Ignored and later back to Default is open again.
+    # Returns the latest state as Graph reported it, or $null when the control is open.
     param(
         [AllowNull()][object]$Control,
         [System.Collections.Generic.HashSet[string]]$AddressedStates
     )
 
-    $updates = Get-ObjectPropertyValue -InputObject $Control -Name 'controlStateUpdates' -Default $null
-    if ($null -eq $updates -or $updates -is [string]) { return $null }
-
-    foreach ($update in @($updates)) {
-        if ($null -eq $update) { continue }
-        $state = [string](Get-ObjectPropertyValue -InputObject $update -Name 'state' -Default '')
-        if (-not [string]::IsNullOrWhiteSpace($state) -and $AddressedStates.Contains($state)) { return $state }
-    }
-
+    $latest = Get-SecureScoreControlLatestState -Control $Control
+    $key = ConvertTo-ControlStateKey -State $latest.State
+    if ($key.Length -eq 0 -or $null -eq $AddressedStates) { return $null }
+    if ($AddressedStates.Contains($key)) { return $latest.State }
     return $null
 }
 
@@ -1558,22 +1871,32 @@ function Get-SecureScoreOpenControlAssessment {
     # Same join as Analysis/Secure Score/o365-secure-score-extract.ps1:
     # controlScores.controlName equals the control profile id. Open means the
     # control was scored, pointsAvailable (max - current, floored at 0) is > 0,
-    # and the profile is not addressed. Catalog profiles absent from the latest
+    # and the profile is not addressed (its latest controlStateUpdates entry is
+    # Ignored, ThirdParty or Reviewed). Catalog profiles absent from the latest
     # score are not applicable, so they are not open.
     param(
         [AllowNull()][object[]]$ControlProfiles,
         [AllowNull()][object[]]$ControlScores
     )
 
+    # Control states reported by Microsoft Graph (secureScoreControlStateUpdate.state): Default,
+    # Ignored, ThirdParty, Reviewed. Default means open. Matching ignores case, spaces and punctuation.
     $addressedStates = @(
+        'Ignored',
+        'ThirdParty',
+        'Reviewed'
+    )
+    # Names used by earlier versions of these scripts. Graph does not document them; they are
+    # still honoured so exports from tenants or tools that use them keep their meaning.
+    $legacyAddressedStateAliases = @(
         'completed',
-        'ignored',
-        'thirdParty',
         'riskAccepted',
         'alternativeMitigation'
     )
     $addressedSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($stateName in $addressedStates) { $null = $addressedSet.Add($stateName) }
+    foreach ($stateName in @($addressedStates + $legacyAddressedStateAliases)) {
+        $null = $addressedSet.Add((ConvertTo-ControlStateKey -State $stateName))
+    }
 
     $scoreByName = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($scoreEntry in @($ControlScores)) {
@@ -1672,7 +1995,7 @@ function Get-SecureScoreOpenControlAssessment {
             $gapList.Add($openRecord) | Out-Null
         }
         elseif ($pointsAvailable -gt 0 -and $isAddressed) {
-            # Ignored, risk-accepted, and other addressed controls can still have
+            # Ignored, ThirdParty, Reviewed, and other addressed controls can still have
             # points available (for example MFARegistrationV2). They stay out of the
             # open count and stay on the gap list with an explicit flag.
             $addressedWithPointsRemaining++
@@ -1916,6 +2239,15 @@ function Get-EnabledMemberMfaRegistration {
 }
 
 function Get-RequiredGraphScopes {
+    # Read permissions requested for a customer app registration.
+    # SharePointTenantSettings.Read.All covers GET /admin/sharepoint/settings.
+    # RoleManagement.Read.Directory covers PIM eligibility and active-assignment
+    # schedules. The satisfaction check also accepts that permission when the
+    # token has both RoleEligibilitySchedule.Read.Directory and
+    # RoleAssignmentSchedule.Read.Directory, or RoleManagement.Read.All, or
+    # RoleManagement.ReadWrite.Directory. Directory.Read.All still covers
+    # GET /roleManagement/directory/roleAssignments, Group.Read.All, and
+    # Organization.Read.All. This requested list stays read-only.
     $scopes = @(
         'AuditLog.Read.All'
         'DeviceManagementManagedDevices.Read.All'
@@ -1926,27 +2258,298 @@ function Get-RequiredGraphScopes {
         'Organization.Read.All'
         'Policy.Read.All'
         'Reports.Read.All'
+        'RoleManagement.Read.Directory'
         'SecurityEvents.Read.All'
+        'SharePointTenantSettings.Read.All'
     )
 
     return @($scopes | Sort-Object -Unique)
 }
 
+function ConvertTo-RequestedGraphScope {
+    param([Parameter(Mandatory)][string]$Scope)
+
+    $trimmed = $Scope.Trim()
+    if ($trimmed -match '://' -or $trimmed -eq '.default') { return $trimmed }
+    return "https://graph.microsoft.com/$trimmed"
+}
+
+function Get-CustomAppDelegatedScope {
+    # Delegated device-code scopes for a customer app. App-only certificate
+    # sign-in cannot use this list; client credentials always send .default.
+    return @(Get-RequiredGraphScopes | ForEach-Object { ConvertTo-RequestedGraphScope -Scope $_ })
+}
+
 function Get-DefaultGraphScopes {
     # Keep the interactive default delegated scope set explicit so the startup guidance,
     # consent expectations, and requested permissions stay aligned.
-    return @(
-        'AuditLog.Read.All'
-        'DeviceManagementManagedDevices.Read.All'
-        'Directory.Read.All'
-        'ExternalConnection.Read.All'
-        'Group.Read.All'
-        'InformationProtectionPolicy.Read.All'
-        'Organization.Read.All'
-        'Policy.Read.All'
-        'Reports.Read.All'
-        'SecurityEvents.Read.All'
+    return @(Get-RequiredGraphScopes)
+}
+
+function Get-ExportCollectorCatalog {
+    return [ordered]@{
+        Core = @(
+            'Metadata'
+            'Licensing'
+            'Identity'
+            'ConditionalAccess'
+            'DataGovernance'
+            'SharePointOneDrive'
+            'Exchange'
+            'Teams'
+            'SearchIndex'
+            'Apps'
+            'SecureScore'
+            'AdoptionSignals'
+        )
+        Advanced = @(
+            'IdentityAccessAdvanced'
+            'DataProtectionAdvanced'
+            'SharePointExposureAdvanced'
+            'TeamsAdvanced'
+            'SearchSemanticAdvanced'
+            'EndpointAppAdvanced'
+            'AdoptionAdvanced'
+            'AppGovernanceAdvanced'
+        )
+    }
+}
+
+function Resolve-ExportCollectorPlan {
+    param(
+        [switch]$CoreOnly,
+        [AllowNull()][string[]]$IncludeCollector,
+        [AllowNull()][string[]]$ExcludeCollector
     )
+
+    $catalog = Get-ExportCollectorCatalog
+    $orderedNames = @($catalog.Core + $catalog.Advanced)
+    $advancedNames = @($catalog.Advanced)
+    $include = @($IncludeCollector | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+    $exclude = @($ExcludeCollector | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+    $selected = [System.Collections.Generic.List[string]]::new()
+    $skipped = [System.Collections.Generic.List[object]]::new()
+
+    foreach ($name in $orderedNames) {
+        $reasons = [System.Collections.Generic.List[string]]::new()
+        if ($CoreOnly -and ($name -in $advancedNames)) {
+            $reasons.Add('Skipped because -CoreOnly excludes advanced collectors.') | Out-Null
+        }
+        if ($include.Count -gt 0 -and ($name -notin $include)) {
+            $reasons.Add('Skipped because it was not named in -IncludeCollector.') | Out-Null
+        }
+        if ($name -in $exclude) {
+            $reasons.Add('Skipped because it was named in -ExcludeCollector.') | Out-Null
+        }
+
+        if ($reasons.Count -gt 0) {
+            $skipped.Add([ordered]@{
+                Name   = $name
+                Reason = ($reasons -join ' ')
+            }) | Out-Null
+        }
+        else {
+            $selected.Add($name) | Out-Null
+        }
+    }
+
+    return [ordered]@{
+        CoreOnly          = [bool]$CoreOnly
+        IncludeCollector  = @($include)
+        ExcludeCollector  = @($exclude)
+        Selected          = @($selected)
+        Skipped           = @($skipped)
+    }
+}
+
+function Set-ReportCollectorSelection {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute(
+        'PSUseShouldProcessForStateChangingFunctions',
+        '',
+        Justification='Writes collector-selection fields on the local report object. It does not change the tenant.')]
+    param()
+
+    $planVariable = Get-Variable -Name ExportCollectorPlan -Scope Script -ErrorAction SilentlyContinue
+    $plan = if ($null -ne $planVariable) { $planVariable.Value } else { $null }
+    $reportVariable = Get-Variable -Name Report -Scope Script -ErrorAction SilentlyContinue
+    if ($null -eq $reportVariable -or $null -eq $reportVariable.Value) { return }
+    $report = $reportVariable.Value
+    if ($report -isnot [System.Collections.IDictionary] -or -not $report.Contains('Metadata')) { return }
+    $metadata = $report['Metadata']
+    if ($null -eq $metadata) {
+        $metadata = [ordered]@{
+            Status = 'not collected'
+            Reason = 'Metadata was not returned by its collector.'
+        }
+        $report['Metadata'] = $metadata
+    }
+    elseif ($metadata -isnot [System.Collections.IDictionary]) { return }
+
+    $skipped = if ($plan -and ($plan -is [System.Collections.IDictionary]) -and $plan.Contains('Skipped')) { @($plan['Skipped']) } else { @() }
+    $selected = if ($plan -and ($plan -is [System.Collections.IDictionary]) -and $plan.Contains('Selected')) { @($plan['Selected']) } else { @() }
+    $metadata['Anonymized'] = [bool](Test-ScriptSwitch -Name 'Anonymize')
+    $metadata['SiteInventoryDetail'] = if (Test-ScriptSwitch -Name 'SiteCountsOnly') { 'counts-only' } else { 'full' }
+    $metadata['SkippedCollectors'] = @($skipped)
+    $metadata['CollectorSelection'] = [ordered]@{
+        CoreOnly         = [bool](Test-ScriptSwitch -Name 'CoreOnly')
+        IncludeCollector = if ($plan -and ($plan -is [System.Collections.IDictionary]) -and $plan.Contains('IncludeCollector')) { @($plan['IncludeCollector']) } else { @() }
+        ExcludeCollector = if ($plan -and ($plan -is [System.Collections.IDictionary]) -and $plan.Contains('ExcludeCollector')) { @($plan['ExcludeCollector']) } else { @() }
+        Ran              = @($selected)
+        SkippedCollectors = @($skipped)
+    }
+}
+
+function Get-StableRedactionToken {
+    param(
+        [Parameter(Mandatory)][string]$Value,
+        [Parameter(Mandatory)][string]$Kind
+    )
+
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Value))
+    }
+    finally {
+        $sha.Dispose()
+    }
+
+    $hex = ([System.BitConverter]::ToString($bytes)).Replace('-', '').ToLowerInvariant()
+    return ('{0}:sha256:{1}' -f $Kind, $hex.Substring(0, 16))
+}
+
+function ConvertTo-RedactedPersonalText {
+    param([AllowNull()][string]$Text)
+
+    if ([string]::IsNullOrEmpty($Text)) { return $Text }
+
+    $urlRegex = [regex]'https?://[^\s''"<>]+'
+    $urlEvaluator = [System.Text.RegularExpressions.MatchEvaluator]{
+        param($match)
+        $raw = [string]$match.Value
+        $trimmed = $raw.TrimEnd('.,);]')
+        $suffix = if ($trimmed.Length -lt $raw.Length) { $raw.Substring($trimmed.Length) } else { '' }
+        if ($trimmed -notmatch '(?i)sharepoint\.com|onedrive\.com') { return $raw }
+        $kind = if ($trimmed -match '(?i)/personal/') { 'onedrive-url' } else { 'sharepoint-url' }
+        return (Get-StableRedactionToken -Value $trimmed -Kind $kind) + $suffix
+    }
+    $updated = $urlRegex.Replace($Text, $urlEvaluator)
+
+    $emailRegex = [regex]'(?i)(?<![\w.+-])[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}(?![\w.+-])'
+    $emailEvaluator = [System.Text.RegularExpressions.MatchEvaluator]{
+        param($match)
+        Get-StableRedactionToken -Value ([string]$match.Value).ToLowerInvariant() -Kind 'email'
+    }
+    return $emailRegex.Replace($updated, $emailEvaluator)
+}
+
+function ConvertTo-AnonymizedNode {
+    param(
+        [AllowNull()]$Node,
+        [string]$PropertyName = ''
+    )
+
+    if ($null -eq $Node) { return $null }
+
+    if ($Node -is [string]) {
+        if ($PropertyName -eq 'ExecutingAdmin' -and $Node -notlike 'not collected*') {
+            return (Get-StableRedactionToken -Value $Node -Kind 'admin')
+        }
+        if ($PropertyName -eq 'Url' -and $Node -match '^https?://') {
+            $kind = if ($Node -match '(?i)/personal/') { 'onedrive-url' } else { 'sharepoint-url' }
+            return (Get-StableRedactionToken -Value $Node -Kind $kind)
+        }
+        return (ConvertTo-RedactedPersonalText -Text $Node)
+    }
+
+    if ($Node -is [System.ValueType] -or $Node -is [datetime] -or $Node -is [datetimeoffset] -or $Node -is [enum]) {
+        return $Node
+    }
+
+    if ($Node -is [System.Collections.IDictionary]) {
+        $copy = [ordered]@{}
+        foreach ($key in @($Node.Keys)) {
+            $copy[[string]$key] = ConvertTo-AnonymizedNode -Node $Node[$key] -PropertyName ([string]$key)
+        }
+        return $copy
+    }
+
+    if (($Node -is [System.Collections.IEnumerable]) -and -not ($Node -is [string])) {
+        $items = [System.Collections.Generic.List[object]]::new()
+        foreach ($item in @($Node)) {
+            $items.Add((ConvertTo-AnonymizedNode -Node $item -PropertyName $PropertyName)) | Out-Null
+        }
+        # The comma keeps a 0- or 1-item result an array instead of unwrapping it.
+        return ,$items.ToArray()
+    }
+
+    $objectCopy = [ordered]@{}
+    foreach ($property in @($Node.PSObject.Properties)) {
+        $objectCopy[$property.Name] = ConvertTo-AnonymizedNode -Node $property.Value -PropertyName $property.Name
+    }
+    return $objectCopy
+}
+
+function Copy-ExportNode {
+    param(
+        [AllowNull()]$Node,
+        [switch]$SiteCountsOnly,
+        [switch]$OmitSites
+    )
+
+    if ($null -eq $Node) { return $null }
+    if ($Node -is [string] -or $Node -is [System.ValueType] -or $Node -is [datetime] -or $Node -is [datetimeoffset] -or $Node -is [enum]) {
+        return $Node
+    }
+
+    $isDictionary = $Node -is [System.Collections.IDictionary]
+    if (-not $isDictionary -and $Node -is [System.Collections.IEnumerable]) {
+        $items = [System.Collections.Generic.List[object]]::new()
+        foreach ($item in @($Node)) {
+            $items.Add((Copy-ExportNode -Node $item)) | Out-Null
+        }
+        return ,$items.ToArray()
+    }
+
+    $copy = [ordered]@{}
+    if ($isDictionary) {
+        $entries = $Node.GetEnumerator()
+    }
+    else {
+        $entries = $Node.PSObject.Properties
+    }
+    foreach ($entry in $entries) {
+        $key = if ($isDictionary) { [string]$entry.Key } else { $entry.Name }
+        $value = $entry.Value
+        # Only SharePointOneDrive.Sites is omitted. Other sections can also have a Sites key.
+        if ($OmitSites -and $key -eq 'Sites') {
+            $omittedCount = if ($null -eq $value) { 0 } else { @($value).Count }
+            $copy[$key] = @()
+            continue
+        }
+        $copy[$key] = Copy-ExportNode -Node $value -OmitSites:($SiteCountsOnly -and $key -eq 'SharePointOneDrive')
+    }
+    if ($OmitSites -and $copy.Contains('Sites')) {
+        $copy['SiteInventoryDetail'] = 'counts-only'
+        $copy['OmittedSiteRowCount'] = $omittedCount
+        $copy['SiteDetailNote'] = 'Per-site rows were omitted by -SiteCountsOnly. Aggregate counts in this section and in SharePointExposureAdvanced are unchanged.'
+    }
+    return $copy
+}
+
+function Protect-ReadinessExport {
+    param(
+        [Parameter(Mandatory)]$Report,
+        [switch]$Anonymize,
+        [switch]$SiteCountsOnly
+    )
+
+    $copy = Copy-ExportNode -Node $Report -SiteCountsOnly:$SiteCountsOnly
+
+    if ($Anonymize) {
+        return (ConvertTo-AnonymizedNode -Node $copy)
+    }
+
+    return $copy
 }
 
 function Test-GraphPermissionsAvailable {
@@ -2053,13 +2656,7 @@ function Get-GraphMissingScopes {
     $requiredScopeList = @($RequiredScopes | ForEach-Object { ConvertTo-NormalizedGraphPermissionName -Value $_ } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique)
 
     $missing = foreach ($requiredScope in $requiredScopeList) {
-        $covered = $false
-        foreach ($grantedScope in $providedScopes) {
-            if (Test-GraphPermissionSatisfied -GrantedPermission $grantedScope -RequiredPermission $requiredScope) {
-                $covered = $true
-                break
-            }
-        }
+        $covered = Test-GraphPermissionSatisfied -RequiredPermission $requiredScope -GrantedPermissionSet $providedScopes
         if (-not $covered) { $requiredScope }
     }
 
@@ -3076,14 +3673,17 @@ function Connect-GraphForExport {
     $graphScopes = if ($script:GraphScopes -and $script:GraphScopes.Count -gt 0) {
         @($script:GraphScopes)
     }
-    elseif ($script:RequestRequiredGraphScopesUpFront) {
-        Get-DefaultGraphScopes
-    }
     elseif ($isDefaultMsClient) {
-        @('https://graph.microsoft.com/.default')
+        # Public client stays on .default unless upfront mode asks for the short
+        # names first. The fallback below still replaces those with .default.
+        if ($script:RequestRequiredGraphScopesUpFront) { @(Get-DefaultGraphScopes) } else { @('https://graph.microsoft.com/.default') }
     }
     else {
-        Get-DefaultGraphScopes
+        @(Get-CustomAppDelegatedScope)
+    }
+
+    if (-not $isDefaultMsClient -and @($graphScopes | Where-Object { [string]$_ -match '(?i)ReadWrite|FullControl|Mail\.Send' }).Count -gt 0) {
+        Write-Warning '-GraphScopes includes a permission outside the exporter read list. Those scopes are requested as supplied. Omit -GraphScopes to request only the read permissions.'
     }
 
     $existingContext = $null
@@ -3098,6 +3698,7 @@ function Connect-GraphForExport {
     if (Get-GraphCertificateMaterialRequested -and -not $contextIsAppOnly) {
         $null = Connect-GraphAppOnlyCertificate -Tenant $script:TenantId -ClientId $script:GraphClientId
         Write-Step 'Connected to Microsoft Graph with an app-only certificate.' -Color Green
+        Write-Step 'App-only sign-in uses https://graph.microsoft.com/.default. The token contains the application permissions already granted on this app registration. Grant only the exporter read permissions; client credentials cannot request a smaller set.' -Color DarkYellow
         return
     }
 
@@ -3178,6 +3779,8 @@ function Connect-GraphForExport {
             Write-Step 'To force consent up front, rerun with: -GraphClientId <your-app-id> -RequestRequiredGraphScopesUpFront' -Color DarkYellow
         }
         Write-Step "If sign-in fails due to missing consent, grant admin consent for the custom app registration: $consentUrl" -Color DarkYellow
+        $scopeNames = @($graphScopes | ForEach-Object { ([string]$_ -replace '^https://graph\.microsoft\.com/','') })
+        Write-Step ("Requested delegated scopes: {0}" -f ($scopeNames -join ', ')) -Color DarkYellow
     }
 
     Write-Step 'Starting device-code sign-in and opening the login page automatically...' -Color DarkYellow
@@ -3659,7 +4262,7 @@ function Get-TenantMetadata {
         TenantId           = if (Test-ValueCollected -Value $tenantIdValue) { $tenantIdValue } else { 'not collected' }
         DefaultDomain      = if (Test-ValueCollected -Value $defaultDomain) { $defaultDomain } else { 'not collected' }
         GeoLocation        = $geoLocation
-        ScriptVersion      = '1.3'
+        ScriptVersion      = '1.5.1'
         RunTimestampUtc    = (Get-Date).ToUniversalTime().ToString('o')
         ExecutingAdmin     = Get-ExecutingAdminLabel
         GrantedScopes      = if ($script:MgContext -and $script:MgContext.Scopes) { @($script:MgContext.Scopes) } elseif (@($script:GraphProvidedScopes).Count -gt 0) { @($script:GraphProvidedScopes) } else { 'not collected' }
@@ -4768,7 +5371,12 @@ function Get-SharePointOneDriveReadinessLocal {
         Sites                  = @($siteSummaries)
         OneDrivePersonalSiteCount = if ($siteInventoryCollected) { $oneDriveCoverage } else { 'not collected' }
         OneDrivePersonalSiteSharePercent = if (-not $siteInventoryCollected) { 'not collected' } elseif (@($siteList).Count -gt 0) { [math]::Round(($oneDriveCoverage / @($siteList).Count) * 100, 2) } else { 0 }
-        OneDriveCoverageMetric = 'Deprecated alias: OneDriveCoveragePercent reflects the share of sampled SharePoint/PnP tenant sites whose URL is a OneDrive personal site, not licensed-user OneDrive provisioning coverage.'
+        OneDriveCoverageMetric = if ($siteInventoryCollected -and $Sample -and ($totalCount -isnot [string]) -and ($totalCount -gt $Max)) {
+            'Deprecated alias: OneDriveCoveragePercent is the share of the -IncludeSampling site list whose URL is a OneDrive personal site, not licensed-user OneDrive provisioning coverage.'
+        }
+        else {
+            'Deprecated alias: OneDriveCoveragePercent is the share of every listed SharePoint and OneDrive site whose URL is a OneDrive personal site, not licensed-user OneDrive provisioning coverage. Sites are listed in full unless -IncludeSampling is set.'
+        }
         OneDriveCoveragePercent = if (-not $siteInventoryCollected) { 'not collected' } elseif (@($siteList).Count -gt 0) { [math]::Round(($oneDriveCoverage / @($siteList).Count) * 100, 2) } else { 0 }
         InactiveSiteCount      = if ($siteInventoryCollected) { $inactive } else { 'not collected' }
         OversharingSignals     = [ordered]@{
@@ -4782,7 +5390,18 @@ function Get-SharePointOneDriveReadinessLocal {
             else {
                 'No oversharing counters collected from standard Get-PnPTenantSite output.'
             }
-            CollectionScope            = if (-not $siteInventoryCollected) { 'not collected' } elseif ($oversharingSignalAvailable) { 'sampled site metadata counters only (not guaranteed tenant-wide)' } else { 'standard PnP tenant site metadata only' }
+            CollectionScope            = if (-not $siteInventoryCollected) {
+                'not collected'
+            }
+            elseif ($oversharingSignalAvailable -and $Sample -and ($totalCount -isnot [string]) -and ($totalCount -gt $Max)) {
+                'per-site metadata counters from the -IncludeSampling site list only (not the full tenant inventory)'
+            }
+            elseif ($oversharingSignalAvailable) {
+                'per-site metadata counters from the collected site list (not a tenant-wide sharing-link report)'
+            }
+            else {
+                'standard PnP tenant site metadata only'
+            }
             CollectionPathUsed         = if (-not $siteInventoryCollected) { 'not collected' } elseif ($oversharingSignalAvailable) { $oversharingPropertySource } else { 'none' }
             CollectionReason           = if (-not $siteInventoryCollected) {
                 $siteCollectionError
@@ -5550,7 +6169,7 @@ function Get-PimDirectorySignal {
         $reason = $eligibilityError
         if ([string]::IsNullOrWhiteSpace($reason)) {
             if (-not [string]::IsNullOrWhiteSpace($eligibilityCode)) { $reason = $eligibilityCode }
-            elseif ($eligibilityStatus) { $reason = "HTTP $eligibilityStatus. RoleEligibilitySchedule.Read.Directory is required, or the tenant does not have Entra ID P2." }
+            elseif ($eligibilityStatus) { $reason = "HTTP $eligibilityStatus. RoleManagement.Read.Directory is required, or the tenant does not have Entra ID P2." }
             else { $reason = 'Role eligibility schedules were not returned.' }
         }
         Register-GraphReportDiagnostic -Uri 'https://graph.microsoft.com/v1.0/roleManagement/directory/roleEligibilitySchedules' -Message $reason -StatusCode $eligibilityStatus -Section 'IdentityAccessAdvanced' -DiagnosticOnly
@@ -6666,6 +7285,146 @@ function Get-GapRootCauseCategory {
     return 'Other'
 }
 
+function Test-DesignPlaceholderField {
+    param(
+        [Parameter(Mandatory)][string]$SectionName,
+        [Parameter(Mandatory)][string]$FieldPath
+    )
+
+    $leaf = (($FieldPath -split '\.')[-1] -replace '\[\d+\]$', '')
+    $placeholders = @{
+        SearchIndex                 = @('RestrictedSearchEnabled', 'SearchSchemaCustomization')
+        Apps                        = @('BrowserSignals', 'EndpointSignals')
+        DataProtectionAdvanced      = @('eDiscoverySignal', 'InsiderRiskSignal')
+        SharePointExposureAdvanced  = @('UnlabeledContentSignal')
+        TeamsAdvanced               = @('GuestAccessPolicySignal', 'ExternalAccessPolicySignal', 'OwnerlessTeamsSignal')
+        SearchSemanticAdvanced      = @('SharePointIndexabilitySignal')
+        EndpointAppAdvanced         = @('BrowserReadinessSignal')
+        AppGovernanceAdvanced       = @('StaleGrantSignal', 'OwnerlessAppSignal')
+        SharePointOneDrive          = @('RestrictedSearchEnabled')
+        ReadinessFlags              = @('RestrictedSearchEnabled')
+    }
+
+    return ($placeholders.ContainsKey($SectionName) -and ($leaf -in @($placeholders[$SectionName])))
+}
+
+function Get-FieldGraphPermissionRequirement {
+    param(
+        [Parameter(Mandatory)][string]$SectionName,
+        [Parameter(Mandatory)][string]$FieldPath
+    )
+
+    $leaf = (($FieldPath -split '\.')[-1] -replace '\[\d+\]$', '')
+    $permissions = $null
+
+    $pimLeaf = @(
+        'PimSignal',
+        'PimEligibleAssignmentCount',
+        'PimPrivilegedRoleEligibleCount',
+        'PimPermanentPrivilegedAssignmentCount',
+        'PimActiveAssignmentScheduleCount',
+        'PimCollectionReason'
+    )
+    $deviceLeaf = @(
+        'ManagedDeviceCount',
+        'CompliantDeviceCount',
+        'WindowsDeviceCount',
+        'DeviceCompliancePercent',
+        'DeviceManagementSignal'
+    )
+    $teamCountLeaf = @('TeamCount', 'PrivateTeamCount', 'PublicTeamCount', 'StaleTeamCount')
+
+    if ($SectionName -eq 'IdentityAccessAdvanced' -and ($leaf -in $pimLeaf)) {
+        $permissions = @('RoleManagement.Read.Directory')
+    }
+    elseif ($SectionName -eq 'Identity' -and $leaf -eq 'SecurityDefaultsEnabled') {
+        $permissions = @('Policy.Read.All')
+    }
+    elseif ($SectionName -eq 'EndpointAppAdvanced' -and ($leaf -in $deviceLeaf)) {
+        $permissions = @('DeviceManagementManagedDevices.Read.All')
+    }
+    elseif ($SectionName -eq 'EndpointAppAdvanced' -and $leaf -eq 'M365AppReportAvailable') {
+        $permissions = @('Reports.Read.All')
+    }
+    elseif ($SectionName -eq 'Teams' -and ($leaf -in $teamCountLeaf)) {
+        $permissions = @('Group.Read.All')
+    }
+    else {
+        switch ($SectionName) {
+            'ConditionalAccess' { $permissions = @('Policy.Read.All') }
+            'Licensing' { $permissions = @('Directory.Read.All', 'Organization.Read.All') }
+            'SearchIndex' { $permissions = @('ExternalConnection.Read.All') }
+            'Apps' { $permissions = @('Reports.Read.All') }
+            'SecureScore' { $permissions = @('SecurityEvents.Read.All') }
+            'AppGovernanceAdvanced' { $permissions = @('Directory.Read.All') }
+            'AdoptionSignals' { $permissions = @('Reports.Read.All') }
+            'AdoptionAdvanced' { $permissions = @('Reports.Read.All') }
+        }
+    }
+
+    return [pscustomobject]@{
+        Mapped     = ($null -ne $permissions)
+        Permission = @($permissions)
+    }
+}
+
+function Get-GraphPermissionNameFromText {
+    param([string]$Text)
+
+    if ([string]::IsNullOrWhiteSpace($Text)) { return }
+
+    $found = [regex]::Matches(
+        $Text,
+        '(?i)\b[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)+\b'
+    )
+    $names = [System.Collections.Generic.List[string]]::new()
+    foreach ($foundName in $found) {
+        $normalized = ConvertTo-NormalizedGraphPermissionName -Value $foundName.Value
+        if ($normalized -notmatch '\.(?:read|readwrite)(?:\.|$)') { continue }
+        if (-not $names.Contains($normalized)) { $names.Add($normalized) }
+    }
+
+    foreach ($name in $names) { $name }
+}
+
+function Get-GapFieldMissingGraphPermission {
+    # A not-collected field records a permission only when that field is blocked
+    # by a missing Graph consent, or when the field is mapped to a permission
+    # that is actually missing. Design placeholders and unrelated gaps stay empty.
+    # The run-level missing list remains on CurrentPrerequisites.
+    param(
+        [Parameter(Mandatory)][string]$SectionName,
+        [Parameter(Mandatory)][string]$FieldPath,
+        [string]$Category = '',
+        [string]$Reason = ''
+    )
+
+    if (Test-DesignPlaceholderField -SectionName $SectionName -FieldPath $FieldPath) { return }
+
+    $requiredNames = @()
+    $requirement = Get-FieldGraphPermissionRequirement -SectionName $SectionName -FieldPath $FieldPath
+    if ($requirement.Mapped) {
+        $requiredNames = @($requirement.Permission)
+    }
+    elseif ($Category -eq 'MissingGraphConsent') {
+        $requiredNames = @(Get-GraphPermissionNameFromText -Text $Reason)
+    }
+
+    if (@($requiredNames).Count -eq 0) { return }
+
+    $missing = @(
+        @($script:GraphMissingScopes) |
+            ForEach-Object { ConvertTo-NormalizedGraphPermissionName -Value $_ } |
+            Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    )
+    foreach ($permission in @($requiredNames)) {
+        $normalized = ConvertTo-NormalizedGraphPermissionName -Value $permission
+        if (-not [string]::IsNullOrWhiteSpace($normalized) -and ($missing -contains $normalized)) {
+            $normalized
+        }
+    }
+}
+
 function Get-PrerequisitesAndGaps {
     $moduleAvailability = [ordered]@{
         GraphCmdletsAvailable = [bool](Get-Command Connect-MgGraph -ErrorAction SilentlyContinue)
@@ -6743,7 +7502,8 @@ function Get-PrerequisitesAndGaps {
         $category = Get-GapRootCauseCategory -SectionName $sectionName -SectionData $sectionData -ModuleAvailability $moduleAvailability -SessionAvailability $sessionAvailability
         $reason = [string](Get-ObjectPropertyValue -InputObject $sectionData -Name 'Reason' -Default '')
         foreach ($fieldPath in @($fieldPaths | Sort-Object -Unique)) {
-            Add-GapEntry -Groups $groupMap -Category $category -Section $sectionName -FieldPath $fieldPath -Reason $reason -MissingGraphPermissions @($script:GraphMissingScopes)
+            $fieldPermissions = @(Get-GapFieldMissingGraphPermission -SectionName $sectionName -FieldPath $fieldPath -Category $category -Reason $reason)
+            Add-GapEntry -Groups $groupMap -Category $category -Section $sectionName -FieldPath $fieldPath -Reason $reason -MissingGraphPermissions $fieldPermissions
         }
     }
 
@@ -6817,42 +7577,43 @@ function Get-Recommendations {
     $highRiskGrantCount = if (Test-ValueCollected -Value $highRiskGrantCountValue) { Get-IntValue -Value $highRiskGrantCountValue -Default 0 } else { $null }
 
     if ($null -ne $mfaEnabledMemberPercent -and $mfaEnabledMemberPercent -lt 80) {
-        $topRisks.Add('MFA registration is below 80% for enabled members; identity posture is insufficient for broad AI rollout.') | Out-Null
-        $quickWins.Add('Increase MFA registration coverage with targeted campaigns and registration policy enforcement.') | Out-Null
+        $topRisks.Add("MFA registration for enabled members is below 80% ($mfaEnabledMemberPercent%). Worth discussing registration coverage before a broad AI rollout.") | Out-Null
+        $quickWins.Add('Discuss targeted MFA registration for enabled members who are not yet registered.') | Out-Null
     }
 
     if ($null -ne $labelsPublished -and -not $labelsPublished) {
-        $topRisks.Add('Sensitivity labels are not broadly published; data classification coverage is low.') | Out-Null
-        $quickWins.Add('Publish baseline sensitivity labels for Exchange, SharePoint, Teams, and Groups.') | Out-Null
+        $topRisks.Add('Sensitivity labels are not broadly published. Worth discussing classification coverage with the customer.') | Out-Null
+        $quickWins.Add('Discuss a baseline set of sensitivity labels for Exchange, SharePoint, Teams, and Groups.') | Out-Null
     }
 
     if ($null -ne $dlpEnforced -and $dlpEnforced -eq 0) {
-        $topRisks.Add('No enforced DLP policy was detected; risk of unintended data disclosure remains high.') | Out-Null
-        $quickWins.Add('Move at least one high-value DLP policy from test mode to enforce mode.') | Out-Null
+        $topRisks.Add('No enforced DLP policy was detected. Worth discussing whether any policy is still in test mode.') | Out-Null
+        $quickWins.Add('Discuss moving one high-value DLP policy from test mode to enforce mode.') | Out-Null
     }
 
     if ($null -ne $anyoneLinkSites -and $anyoneLinkSites -gt 0) {
-        $topRisks.Add("$($anyoneLinkSites) sampled SharePoint/OneDrive sites allow anonymous links.") | Out-Null
-        $quickWins.Add('Tighten external sharing defaults and reduce anonymous link usage in high-value sites.') | Out-Null
+        $inventoryScope = if (Test-ScriptSwitch -Name 'IncludeSampling') { 'in the sampled site list' } else { 'in the collected site inventory' }
+        $topRisks.Add("$anyoneLinkSites SharePoint or OneDrive sites $inventoryScope allow anyone links. Worth discussing external sharing with the customer.") | Out-Null
+        $quickWins.Add('Discuss external sharing defaults and where anyone links are still appropriate.') | Out-Null
     }
     elseif ($null -eq $anyoneLinkSites -and (Get-ObjectPropertyValue -InputObject $spo -Name 'AnyoneLinksPossible' -Default $false) -eq $true) {
-        $topRisks.Add('Tenant sharing allows anyone links, and per-site anyone-link counts were not collected.') | Out-Null
-        $quickWins.Add('Collect a SharePoint site inventory and restrict anyone-link sharing where the tenant still allows it.') | Out-Null
+        $topRisks.Add('Tenant sharing allows anyone links, and per-site anyone-link counts were not collected. Worth discussing before treating exposure as known.') | Out-Null
+        $quickWins.Add('Discuss collecting a SharePoint site inventory where the tenant still allows anyone links.') | Out-Null
     }
 
     if ($null -ne $highRiskGrantCount -and $highRiskGrantCount -gt 0) {
-        $topRisks.Add("Detected $($highRiskGrantCount) high-risk OAuth grants with elevated scopes.") | Out-Null
-        $quickWins.Add('Review and remove unnecessary high-scope app grants; enforce app governance approvals.') | Out-Null
+        $topRisks.Add("$highRiskGrantCount OAuth grants include broad delegated scopes (Mail.ReadWrite, Files.ReadWrite.All, Sites.FullControl.All, or Directory.ReadWrite.All). Worth reviewing with the customer.") | Out-Null
+        $quickWins.Add('Discuss which broad app grants are still required.') | Out-Null
     }
 
     if ($null -ne $activeUserPercent -and $activeUserPercent -lt 30) {
-        $quickWins.Add('Run user enablement and scenario-led training to improve 30-day workload adoption.') | Out-Null
+        $quickWins.Add('Discuss enablement for workloads with low 30-day activity before an AI rollout.') | Out-Null
     }
 
     return [ordered]@{
         TopRisks = @($topRisks)
         QuickWins = @($quickWins)
-        OverallReadiness = if (-not (Test-ValueCollected -Value $overallScore)) { 'unknown' } elseif ((Get-DoubleValue -Value $overallScore -Default 0) -ge 75) { 'strong' } elseif ((Get-DoubleValue -Value $overallScore -Default 0) -ge 50) { 'moderate' } else { 'needs improvement' }
+        OverallReadiness = if (-not (Test-ValueCollected -Value $overallScore)) { 'unknown' } elseif ((Get-DoubleValue -Value $overallScore -Default 0) -ge 75) { 'strong' } elseif ((Get-DoubleValue -Value $overallScore -Default 0) -ge 50) { 'moderate' } else { 'foundational' }
     }
 }
 
@@ -6911,6 +7672,8 @@ if ($SharePointCollectionChild) {
 
     exit 0
 }
+
+$connectionAttempted = $false
 try {
     $resolvedOutputPath = Resolve-OutputFilePath -Path $OutputPath
     Initialize-GraphRuntimeState
@@ -6925,6 +7688,7 @@ try {
     if (-not $modulesOk) {
         Write-Warning 'Some optional PowerShell modules are unavailable; continuing with Graph REST and available service connectors.'
     }
+    $connectionAttempted = $true
     Connect-Services
 
     Write-Phase 'Permission Validation'
@@ -6965,8 +7729,22 @@ try {
         [ordered]@{ Section = 'AppGovernanceAdvanced'; Action = { Get-AppGovernanceAdvanced } }
     )
 
-    $script:CollectorStepTotal = @($collectorDefinitions).Count
+    $script:ExportCollectorPlan = Resolve-ExportCollectorPlan -CoreOnly:$CoreOnly -IncludeCollector $IncludeCollector -ExcludeCollector $ExcludeCollector
+    foreach ($skippedCollector in @($script:ExportCollectorPlan.Skipped)) {
+        $script:Report[[string]$skippedCollector.Name] = [ordered]@{
+            Status = 'skipped'
+            Reason = [string]$skippedCollector.Reason
+        }
+    }
+    if (@($script:ExportCollectorPlan.Skipped).Count -gt 0) {
+        $skippedNames = @($script:ExportCollectorPlan.Skipped | ForEach-Object { [string]$_.Name })
+        Write-Step ("Skipping collectors: {0}" -f ($skippedNames -join ', ')) -Color Yellow
+    }
+
+    $selectedCollectorNames = @($script:ExportCollectorPlan.Selected)
+    $script:CollectorStepTotal = @($selectedCollectorNames).Count
     foreach ($collector in @($collectorDefinitions)) {
+        if (([string]$collector.Section) -notin $selectedCollectorNames) { continue }
         Invoke-Collector -Section ([string]$collector.Section) -Action $collector.Action
     }
 
@@ -6979,6 +7757,7 @@ try {
     Invoke-Collector -Section 'ReadinessEvidence' -Action { Get-ReadinessEvidence }
     Invoke-Collector -Section 'Recommendations' -Action { Get-Recommendations }
     Invoke-Collector -Section 'PrerequisitesAndGaps' -Action { Get-PrerequisitesAndGaps }
+    Set-ReportCollectorSelection
     Write-Progress -Id 1 -Activity 'Microsoft 365 AI Readiness Export' -Completed
 
     # ========================================================================
@@ -6987,7 +7766,7 @@ try {
     Write-Phase 'Output'
     $reportWritten = $false
     if ($PSCmdlet.ShouldProcess($resolvedOutputPath, 'Write AI readiness JSON report')) {
-        $outputDirectory = Split-Path -Path $resolvedOutputPath -Parent
+        $outputDirectory = [System.IO.Path]::GetDirectoryName($resolvedOutputPath)
         if (-not [string]::IsNullOrWhiteSpace($outputDirectory) -and -not (Test-Path -LiteralPath $outputDirectory)) {
             [void][System.IO.Directory]::CreateDirectory($outputDirectory)
         }
@@ -7002,7 +7781,16 @@ try {
             $exportReport[$key] = $script:Report[$key]
         }
 
-        $exportReport | ConvertTo-Json -Depth 15 | Out-File -LiteralPath $resolvedOutputPath -Encoding utf8NoBOM -ErrorAction Stop
+        if ($Anonymize -or $SiteCountsOnly) {
+            $exportReport = Protect-ReadinessExport -Report $exportReport -Anonymize:$Anonymize -SiteCountsOnly:$SiteCountsOnly
+        }
+
+        try {
+            $exportReport | ConvertTo-Json -Depth 15 | Out-File -LiteralPath $resolvedOutputPath -Encoding utf8NoBOM -ErrorAction Stop
+        }
+        catch {
+            throw "Could not export JSON to '$resolvedOutputPath'. Check write access and free space. $($_.Exception.Message)"
+        }
         $reportWritten = $true
         Write-Step "AI readiness export complete: $resolvedOutputPath" -Color Green
     }
@@ -7089,7 +7877,9 @@ finally {
     # ========================================================================
     # CLEANUP
     # ========================================================================
-    Disconnect-Services
+    if ($connectionAttempted) {
+        Disconnect-Services
+    }
 }
 
 $global:LASTEXITCODE = $script:ExitCode

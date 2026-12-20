@@ -8,7 +8,7 @@ Practical scripts, tools, and simulation assets for Microsoft 365 administration
 
 ## Simulators
 
-Use these interactive simulators to walk through common Microsoft 365 security scenarios.
+Use these interactive simulators to explore Microsoft 365 security scenarios and other models.
 
 | Simulator | What it helps with |
 | --- | --- |
@@ -17,21 +17,13 @@ Use these interactive simulators to walk through common Microsoft 365 security s
 | [M365 License Coverage](https://directorcia.github.io/Office365/m365-license-coverage-sim.html) | Compares selected Microsoft 365 products with security and compliance requirements, highlighting illustrative gaps and potential overlaps. |
 | [Image Model Comparison](https://directorcia.github.io/Office365/image-comparison.html) | Compares image-generation results from different models, including creation dates and image properties. |
 | [Grow Bugs](https://directorcia.github.io/Office365/grow-bugs.html) | Explores bug survival in seeded, configurable habitats with optional evolution and renewable food. |
+| [Skyscraper Elevators](https://directorcia.github.io/Office365/skyscraper-elevators.html) | Simulates configurable towers, random passenger arrivals, meeting-exit crowds, and lift outages; compares six dispatch algorithms by throughput, wait times, and passenger frustration. |
+| [MSP Help Desk](https://directorcia.github.io/Office365/msp-helpdesk-simulation.html) | Simulates MSP ticket queues, skill tiers, WIP limits, context switching, incident surges, and technician outages; compares seven dispatch strategies by SLA compliance, response/resolution times, and client frustration. |
+| [Checkers](https://directorcia.github.io/Office365/checkers-simulation.html) | Play Red, Black, or both sides against a Beginner-to-Expert engine, inspect moves on an advantage curve, run multi-game benchmarks, or pit per-side LLMs (OpenAI, Anthropic, Gemini, DeepSeek, Groq, Grok (xAI), OpenRouter, or custom local endpoints) with API verification and visible prompt/reply tracking. |
+| [Connect 4](https://directorcia.github.io/Office365/connect4-simulation.html) | Play Red or Yellow against a Beginner-to-Expert engine or a friend, watch a seeded computer match, or send either side to an LLM (OpenAI, Anthropic, Gemini, DeepSeek, Groq, Grok (xAI), OpenRouter, or a custom local endpoint) with the same key handling, verification, and prompt log as Checkers. |
 
 ## Games
 
+- [Checkers / English draughts](https://directorcia.github.io/Office365/checkers-simulation.html) — Play standard 8×8 checkers against the computer, against a friend on one device, or watch a seeded computer match with move-by-move timeline scrubbing, starting-scenario presets, a live evaluation chart, and a multi-game series benchmark.
+- [Connect 4](https://directorcia.github.io/Office365/connect4-simulation.html) — Play standard 7×6 Connect 4 as Red or Yellow against the built-in engine, against a friend, or against an LLM. Includes gravity drops, winning-line highlights, undo, hints, and a session scoreboard.
 - [Tigers in the Snow / Ardennes: Winter Offensive](https://directorcia.github.io/Office365/tigersinsnow/) — A browser-based retro wargame inspired by the Battle of the Bulge.
-
-## Linux SharePoint certificate connection
-
-`o365-connect-pnp-cert-linux.ps1` (version 1.1) creates a PnP certificate and connects to SharePoint Online on Linux.
-
-- `-DeviceCodeTimeoutSeconds` (default 900) is how long provisioning waits for device-code sign-in. Polling retries transient network read timeouts until that window ends. The Graph PowerShell SDK's own device-code sign-in stops after 120 seconds, so the script acquires the token itself.
-- `-SharePointPermission` accepts `Sites.FullControl.All` (default), `Sites.Read.All`, or `Sites.Selected`. Graph `Application.Read.All` is still granted.
-- `-ProvisionEntraApp` can reuse a PFX already on disk (`-CertificateFilePath` or `-CertificatePath`, or `-CertificateThumbprint`) instead of `-GenerateLocalCertificate`.
-- Saved profiles match tenant, tenant id, organization, default domain, and profile name without case sensitivity. A vanity domain or tenant GUID matches a profile stored as the tenant's `*.onmicrosoft.com` domain. When several profiles match, pass `-ProfileName`.
-
-## Connect
-
-- Twitter: [@directorcia](https://www.twitter.com/directorcia)
-- Blog: [CIAOPS](https://blog.ciaops.com)

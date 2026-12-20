@@ -251,7 +251,7 @@ Describe 'm365-ai-ready-export' {
             Assert-Equal $withLinks.DomainScores.ContentExposure 0 'Anyone-link sites receive the present weight of 0.'
             Assert-Equal $withLinks.RiskSignals.AnyoneLinkSites 115 'Risk signals keep the anyone-link site count.'
             $linkRecommendations = Get-Recommendations
-            Assert-True ((@($linkRecommendations.TopRisks) -join "`n") -match '115 sampled SharePoint/OneDrive sites allow anonymous links') 'Recommendations follow the corrected anyone-link count.'
+            Assert-True ((@($linkRecommendations.TopRisks) -join "`n") -match '115 SharePoint or OneDrive sites in the collected site inventory allow anyone links') 'Recommendations follow the corrected anyone-link count.'
         }
     }
 
@@ -331,6 +331,19 @@ Describe 'm365-ai-ready-export' {
             Assert-Equal $licensing.PrereqReadyUserCount 1 'Only the user with all four enabled workload services is counted ready.'
             Assert-Equal $licensing.PrereqReadyDenominator 1 'Guests are excluded from the licence-readiness denominator.'
             Assert-Equal $licensing.PrereqReadyPercent 100 'PrereqReadyPercent uses enabled member users, so 1 of 1 members is 100%.'
+        }
+
+        It 'rejects directories, non-filesystem destinations and files used as parent directories' {
+            foreach ($path in @([System.IO.Path]::GetTempPath().TrimEnd('\', '/'), 'Env:\PATH', "$scriptPath\report.json", '.\missing-folder\')) {
+                $failure = $null
+                try {
+                    $null = Resolve-OutputFilePath -Path $path
+                }
+                catch {
+                    $failure = $_.Exception.Message
+                }
+                Assert-True ($failure -like '*OutputPath*') "Expected an actionable error for '$path'."
+            }
         }
 
         It 'resolves output paths with spaces without creating directories prematurely and enforces Child parameter set' {
@@ -1420,6 +1433,353 @@ Assert-True ($labelAdvanced.LabelPoliciesPublished -ne 0) 'A missing label count
             Assert-Equal $evidence.DomainScores.IdentityAccess 100 '20 percent meets the advanced MFA threshold and earns that weight.'
             Assert-Equal $evidence.DataCompleteness.MeasuredMetricWeight 30 'The existing advanced MFA weight is measured.'
             Assert-Equal $evidence.DataCompleteness.PossibleMetricWeight 500 'PIM does not add a new scoring weight.'
+        }
+    }
+
+    Context 'Collector selection, anonymizing, and parameter binding' {
+        It 'keeps the custom-app scope list to the read permissions' {
+            $required = @(Get-RequiredGraphScopes)
+            Assert-Equal @($required).Count 12 'The customer read list has 12 permissions.'
+            foreach ($scope in @(
+                'AuditLog.Read.All'
+                'DeviceManagementManagedDevices.Read.All'
+                'Directory.Read.All'
+                'ExternalConnection.Read.All'
+                'Group.Read.All'
+                'InformationProtectionPolicy.Read.All'
+                'Organization.Read.All'
+                'Policy.Read.All'
+                'Reports.Read.All'
+                'RoleManagement.Read.Directory'
+                'SecurityEvents.Read.All'
+                'SharePointTenantSettings.Read.All'
+            )) {
+                Assert-True ($required -contains $scope) "$scope stays in the read list."
+            }
+            Assert-True (-not (@($required) -match 'ReadWrite|FullControl|RoleEligibilitySchedule|RoleAssignmentSchedule')) 'The read list does not add write permissions or the narrower PIM schedule roles.'
+
+            $requested = @(Get-CustomAppDelegatedScope)
+            Assert-Equal @($requested).Count 12 'Delegated custom-app sign-in requests those 12 scopes.'
+            Assert-True ($requested -contains 'https://graph.microsoft.com/SharePointTenantSettings.Read.All') 'The SharePoint settings fallback permission is requested.'
+            Assert-True ($requested -contains 'https://graph.microsoft.com/RoleManagement.Read.Directory') 'The PIM schedule permission is requested.'
+            Assert-True ($requested -contains 'https://graph.microsoft.com/Directory.Read.All') 'Delegated scopes use the Graph resource prefix.'
+            Assert-True (-not ($requested -contains 'https://graph.microsoft.com/.default')) 'A custom app does not request .default during delegated sign-in.'
+        }
+
+        It 'selects core collectors and records skipped advanced collectors' {
+            $plan = Resolve-ExportCollectorPlan -CoreOnly
+            Assert-Equal @($plan.Selected).Count 12 'CoreOnly keeps the 12 core collectors.'
+            Assert-Equal @($plan.Skipped).Count 8 'CoreOnly skips the 8 advanced collectors.'
+            Assert-True (@($plan.Selected) -contains 'SharePointOneDrive') 'SharePointOneDrive stays in the core set.'
+            Assert-True (@($plan.Skipped | ForEach-Object { $_.Name }) -contains 'IdentityAccessAdvanced') 'IdentityAccessAdvanced is skipped by CoreOnly.'
+            Assert-True ((@($plan.Skipped) | Where-Object { $_.Name -eq 'AppGovernanceAdvanced' }).Reason -match '-CoreOnly') 'The skip reason names -CoreOnly.'
+
+            $filtered = Resolve-ExportCollectorPlan -IncludeCollector @('Identity', 'TeamsAdvanced') -ExcludeCollector @('TeamsAdvanced')
+            Assert-Equal @($filtered.Selected).Count 1 'Exclude wins over include.'
+            Assert-Equal $filtered.Selected[0] 'Identity' 'Only the included collector that was not excluded runs.'
+            $teamsSkip = @($filtered.Skipped | Where-Object { $_.Name -eq 'TeamsAdvanced' })
+            Assert-Equal @($teamsSkip).Count 1 'The excluded advanced collector is recorded.'
+            Assert-True ($teamsSkip[0].Reason -match '-ExcludeCollector') 'The skip reason names -ExcludeCollector.'
+
+            $defaultPlan = Resolve-ExportCollectorPlan
+            Assert-Equal @($defaultPlan.Skipped).Count 0 'The default plan skips nothing.'
+            Assert-Equal @($defaultPlan.Selected).Count 20 'The default plan runs all 20 collectors.'
+
+            $script:Report = [ordered]@{
+                Metadata = [ordered]@{ Status = 'skipped'; Reason = 'Skipped because -CoreOnly excludes advanced collectors.' }
+            }
+            $script:ExportCollectorPlan = $plan
+            $script:CoreOnly = $true
+            Set-ReportCollectorSelection
+            Assert-Equal @($script:Report.Metadata.SkippedCollectors).Count 8 'Skipped collectors are recorded on Metadata.'
+            Assert-Equal $script:Report.Metadata.Status 'skipped' 'Recording the skip list keeps the skipped status.'
+            Assert-True ($script:Report.Metadata.CollectorSelection.CoreOnly) 'CollectorSelection records -CoreOnly.'
+        }
+
+        It 'hashes admin and site URLs and can omit per-site rows' {
+            $report = [ordered]@{
+                Metadata = [ordered]@{
+                    ExecutingAdmin = 'alex@contoso.com'
+                    TenantId = '11111111-2222-3333-4444-555555555555'
+                    Anonymized = $true
+                }
+                SharePointOneDrive = [ordered]@{
+                    Status = 'reported'
+                    TotalSiteCount = 2
+                    Sites = @(
+                        [ordered]@{ Url = 'https://contoso.sharepoint.com/sites/finance'; SharingCapability = 'Disabled' }
+                        [ordered]@{ Url = 'https://contoso-my.sharepoint.com/personal/alex_contoso_com/Documents'; SharingCapability = 'ExternalUserAndGuestSharing' }
+                    )
+                }
+                Errors = @(
+                    [ordered]@{ Detail = 'Failed for https://contoso.sharepoint.com/sites/finance and alex@contoso.com' }
+                )
+            }
+
+            $hashed = Protect-ReadinessExport -Report $report -Anonymize
+            Assert-True ($hashed.Metadata.ExecutingAdmin -match '^admin:sha256:[0-9a-f]{16}$') 'ExecutingAdmin is replaced with a stable hash.'
+            Assert-True ($hashed.Metadata.ExecutingAdmin -notmatch 'alex@contoso.com') 'The admin address is not left in ExecutingAdmin.'
+            Assert-Equal $hashed.Metadata.TenantId '11111111-2222-3333-4444-555555555555' 'Tenant ID is not hashed.'
+            Assert-True ($hashed.SharePointOneDrive.Sites[0].Url -match '^sharepoint-url:sha256:') 'SharePoint site URLs are hashed.'
+            Assert-True ($hashed.SharePointOneDrive.Sites[1].Url -match '^onedrive-url:sha256:') 'OneDrive URLs are hashed with an onedrive prefix.'
+            Assert-True ($hashed.Errors[0].Detail -notmatch 'sharepoint.com') 'SharePoint URLs in error text are hashed.'
+            Assert-True ($hashed.Errors[0].Detail -notmatch 'alex@contoso.com') 'Email addresses in error text are hashed.'
+            $again = Protect-ReadinessExport -Report $report -Anonymize
+            Assert-Equal $again.Metadata.ExecutingAdmin $hashed.Metadata.ExecutingAdmin 'The same admin value hashes the same way.'
+            Assert-Equal $report.Metadata.ExecutingAdmin 'alex@contoso.com' 'Anonymizing the export copy leaves the source report unchanged.'
+
+            $countsOnly = Protect-ReadinessExport -Report $report -SiteCountsOnly
+            Assert-Equal @($countsOnly.SharePointOneDrive.Sites).Count 0 'SiteCountsOnly removes per-site rows.'
+            Assert-Equal $countsOnly.SharePointOneDrive.OmittedSiteRowCount 2 'SiteCountsOnly records how many rows were omitted.'
+            Assert-Equal $countsOnly.SharePointOneDrive.TotalSiteCount 2 'Aggregate counts stay in place.'
+            Assert-Equal $countsOnly.SharePointOneDrive.SiteInventoryDetail 'counts-only' 'The section records counts-only mode.'
+        }
+
+        It 'counts null inventory as zero without removing unrelated site lists' {
+            $report = [ordered]@{
+                SharePointOneDrive = [pscustomobject]@{ Sites = $null }
+                Other = [ordered]@{ Sites = @('keep') }
+            }
+            $result = Protect-ReadinessExport -Report $report -SiteCountsOnly
+            Assert-Equal $result.SharePointOneDrive.OmittedSiteRowCount 0 'Null is not a site row.'
+            Assert-True ($result.SharePointOneDrive.Sites -is [array]) 'Sites stays an array.'
+            Assert-Equal $result.Other.Sites[0] 'keep' 'Other site lists are preserved.'
+        }
+
+        It 'omits site rows before anonymizing without changing the scoring input' {
+            $report = [ordered]@{
+                SharePointOneDrive = [ordered]@{ Sites = @([ordered]@{ Url = 'https://contoso.sharepoint.com/sites/demo' }) }
+                Metadata = [ordered]@{ ExecutingAdmin = 'alex@contoso.com' }
+            }
+            $result = Protect-ReadinessExport -Report $report -SiteCountsOnly -Anonymize
+            Assert-Equal $result.SharePointOneDrive.OmittedSiteRowCount 1 'One row omitted.'
+            Assert-Equal $result.SharePointOneDrive.Sites.Count 0 'No sites exported.'
+            Assert-Equal $report.SharePointOneDrive.Sites.Count 1 'Source inventory remains intact.'
+            Assert-True ($result.Metadata.ExecutingAdmin -ne 'alex@contoso.com') 'Admin is anonymized.'
+        }
+
+        It 'binds the new parameters without starting a sign-in' {
+            $paramText = $ast.ParamBlock.Extent.Text
+            $binder = [scriptblock]::Create(@"
+[CmdletBinding(SupportsShouldProcess, DefaultParameterSetName = 'Standard')]
+$paramText
+[pscustomobject]@{
+    GraphClientId = `$GraphClientId
+    TenantId = `$TenantId
+    CoreOnly = [bool]`$CoreOnly
+    Anonymize = [bool]`$Anonymize
+    SiteCountsOnly = [bool]`$SiteCountsOnly
+    IncludeCollector = @(`$IncludeCollector)
+    ExcludeCollector = @(`$ExcludeCollector)
+    GraphCertificateThumbprint = `$GraphCertificateThumbprint
+    GraphCertificatePath = `$GraphCertificatePath
+}
+"@)
+            $bound = & $binder -ClientId '11111111-2222-3333-4444-555555555555' -TenantId 'contoso.onmicrosoft.com' -CoreOnly -Anonymize -SiteCountsOnly -IncludeCollector Metadata,Identity -ExcludeCollector AppGovernanceAdvanced -GraphCertificateThumbprint '0123456789ABCDEF0123456789ABCDEF01234567' -GraphCertificatePath '.\app.pfx'
+            Assert-Equal $bound.GraphClientId '11111111-2222-3333-4444-555555555555' '-ClientId binds to GraphClientId.'
+            Assert-Equal $bound.TenantId 'contoso.onmicrosoft.com' '-TenantId still binds.'
+            Assert-True $bound.CoreOnly '-CoreOnly binds.'
+            Assert-True $bound.Anonymize '-Anonymize binds.'
+            Assert-True $bound.SiteCountsOnly '-SiteCountsOnly binds.'
+            Assert-Equal @($bound.IncludeCollector).Count 2 '-IncludeCollector accepts real collector names.'
+            Assert-Equal $bound.ExcludeCollector[0] 'AppGovernanceAdvanced' '-ExcludeCollector accepts a real collector name.'
+            Assert-Equal $bound.GraphCertificateThumbprint '0123456789ABCDEF0123456789ABCDEF01234567' 'Certificate thumbprint still binds.'
+            Assert-Equal $bound.GraphCertificatePath '.\app.pfx' 'PFX path still binds.'
+
+            $rejected = $false
+            try {
+                $null = & $binder -IncludeCollector 'NotARealCollector'
+            }
+            catch {
+                $rejected = $true
+                Assert-True ($_.Exception.Message -match 'NotARealCollector|ValidateSet') 'An unknown collector name is rejected by validation.'
+            }
+            Assert-True $rejected 'Parameter binding rejects an unknown collector before the script body runs.'
+
+            $command = Get-Command $scriptPath
+            Assert-True ($command.Parameters.ContainsKey('CoreOnly')) 'CoreOnly is a script parameter.'
+            Assert-True ($command.Parameters['GraphClientId'].Aliases -contains 'ClientId') 'ClientId is an alias of GraphClientId.'
+            Assert-True (@($command.Parameters['IncludeCollector'].Attributes | Where-Object { $_ -is [System.Management.Automation.ValidateSetAttribute] }).Count -gt 0) 'IncludeCollector validates collector names.'
+        }
+
+        It 'does not call tenant-changing Microsoft 365 cmdlets' {
+            $forbidden = @($ast.FindAll({
+                param($node)
+                $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -match '^(Set|New|Remove|Add|Enable|Disable)-(Mg|AzureAD|Msol|EXO|UnifiedGroup|Cs|PnP|SPO)'
+            }, $true))
+            Assert-Equal @($forbidden).Count 0 'The script does not call Set-/New-/Remove-/Add-/Enable-/Disable- cmdlets against Microsoft 365.'
+        }
+    }
+
+    Context 'Permission satisfaction and per-field gap permissions' {
+        It 'treats RoleManagement.Read.Directory as covered by the schedule pair or a role-management superset' {
+            $source = Get-Content -LiteralPath $scriptPath -Raw
+            Assert-True ($source -match "ScriptVersion\s+=\s+'1\.5\.1'") 'ScriptVersion is 1.5.1.'
+
+            Assert-True (Test-GraphPermissionSatisfied -RequiredPermission 'RoleManagement.Read.Directory' -GrantedPermissionSet @(
+                    'RoleEligibilitySchedule.Read.Directory',
+                    'RoleAssignmentSchedule.Read.Directory'
+                )) 'Both PIM schedule read permissions together cover RoleManagement.Read.Directory.'
+            Assert-True (-not (Test-GraphPermissionSatisfied -GrantedPermission 'RoleEligibilitySchedule.Read.Directory' -RequiredPermission 'RoleManagement.Read.Directory')) 'RoleEligibilitySchedule.Read.Directory alone does not cover RoleManagement.Read.Directory.'
+            Assert-True (-not (Test-GraphPermissionSatisfied -GrantedPermission 'RoleAssignmentSchedule.Read.Directory' -RequiredPermission 'RoleManagement.Read.Directory')) 'RoleAssignmentSchedule.Read.Directory alone does not cover RoleManagement.Read.Directory.'
+            Assert-True (Test-GraphPermissionSatisfied -GrantedPermission 'RoleManagement.Read.All' -RequiredPermission 'RoleManagement.Read.Directory') 'RoleManagement.Read.All covers RoleManagement.Read.Directory.'
+            Assert-True (Test-GraphPermissionSatisfied -GrantedPermission 'RoleManagement.ReadWrite.Directory' -RequiredPermission 'RoleManagement.Read.Directory') 'RoleManagement.ReadWrite.Directory covers RoleManagement.Read.Directory.'
+            Assert-True (Test-GraphPermissionSatisfied -GrantedPermission 'RoleManagement.ReadWrite.All' -RequiredPermission 'RoleManagement.Read.Directory') 'RoleManagement.ReadWrite.All covers RoleManagement.Read.Directory.'
+            Assert-True (-not (Test-GraphPermissionSatisfied -GrantedPermission 'Directory.Read.All' -RequiredPermission 'RoleManagement.Read.Directory')) 'Directory.Read.All does not cover RoleManagement.Read.Directory.'
+            Assert-True (Test-GraphPermissionSatisfied -GrantedPermission 'Directory.Read.All' -RequiredPermission 'Group.Read.All') 'Directory.Read.All covers Group.Read.All.'
+            Assert-True (Test-GraphPermissionSatisfied -GrantedPermission 'Directory.Read.All' -RequiredPermission 'Organization.Read.All') 'Directory.Read.All covers Organization.Read.All.'
+            Assert-True (Test-GraphPermissionSatisfied -GrantedPermission 'Directory.ReadWrite.All' -RequiredPermission 'Group.Read.All') 'Directory.ReadWrite.All covers Group.Read.All.'
+            Assert-True (Test-GraphPermissionSatisfied -GrantedPermission 'Directory.ReadWrite.All' -RequiredPermission 'Organization.Read.All') 'Directory.ReadWrite.All covers Organization.Read.All.'
+
+            $required = @(Get-RequiredGraphScopes)
+            Assert-True ($required -contains 'RoleManagement.Read.Directory') 'The customer app list still requests RoleManagement.Read.Directory.'
+            Assert-True (-not ($required -contains 'RoleEligibilitySchedule.Read.Directory')) 'The customer app list does not add RoleEligibilitySchedule.Read.Directory.'
+            Assert-True (-not ($required -contains 'RoleAssignmentSchedule.Read.Directory')) 'The customer app list does not add RoleAssignmentSchedule.Read.Directory.'
+            Assert-True (-not (@($required) -match 'ReadWrite')) 'The customer app list stays read-only.'
+
+            function Get-MgContext { return $null }
+            function Get-UnsignedRoleJwt {
+                param([hashtable]$ClaimSet)
+                $json = $ClaimSet | ConvertTo-Json -Compress -Depth 6
+                $encodedClaimSet = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($json)).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+                return ('e30.{0}.sig' -f $encodedClaimSet)
+            }
+
+            $script:GraphAccessToken = Get-UnsignedRoleJwt @{
+                roles = @(
+                    'Directory.Read.All',
+                    'AuditLog.Read.All',
+                    'Policy.Read.All',
+                    'Reports.Read.All',
+                    'RoleEligibilitySchedule.Read.Directory',
+                    'RoleAssignmentSchedule.Read.Directory',
+                    'DeviceManagementManagedDevices.Read.All',
+                    'ExternalConnection.Read.All',
+                    'InformationProtectionPolicy.Read.All',
+                    'SecurityEvents.Read.All',
+                    'SharePointTenantSettings.Read.All'
+                )
+                scp = ''
+            }
+            $missingLive = @(Get-GraphMissingScopes -RequiredScopes @(Get-RequiredGraphScopes))
+            Assert-Equal @($missingLive).Count 0 'Directory.Read.All plus the PIM schedule pair leaves the required read list satisfied.'
+            Assert-True (-not ($missingLive -contains 'rolemanagement.read.directory')) 'The schedule pair does not leave rolemanagement.read.directory missing.'
+            Assert-True (-not ($missingLive -contains 'group.read.all')) 'Directory.Read.All does not leave group.read.all missing.'
+            Assert-True (-not ($missingLive -contains 'organization.read.all')) 'Directory.Read.All does not leave organization.read.all missing.'
+
+            $script:GraphAccessToken = Get-UnsignedRoleJwt @{
+                roles = @('Directory.Read.All', 'RoleEligibilitySchedule.Read.Directory')
+                scp = ''
+            }
+            $missingHalf = @(Get-GraphMissingScopes -RequiredScopes @('RoleManagement.Read.Directory', 'Group.Read.All', 'Organization.Read.All'))
+            Assert-Equal @($missingHalf).Count 1 'One schedule permission still leaves RoleManagement.Read.Directory missing.'
+            Assert-Equal $missingHalf[0] 'rolemanagement.read.directory' 'The remaining missing permission is rolemanagement.read.directory.'
+
+            $script:GraphAccessToken = Get-UnsignedRoleJwt @{ roles = @('RoleManagement.Read.All'); scp = '' }
+            Assert-Equal @(Get-GraphMissingScopes -RequiredScopes @('RoleManagement.Read.Directory')).Count 0 'A RoleManagement.Read.All app role satisfies RoleManagement.Read.Directory.'
+
+            $script:GraphAccessToken = Get-UnsignedRoleJwt @{ roles = @('RoleManagement.ReadWrite.Directory'); scp = '' }
+            Assert-Equal @(Get-GraphMissingScopes -RequiredScopes @('RoleManagement.Read.Directory')).Count 0 'A RoleManagement.ReadWrite.Directory app role satisfies RoleManagement.Read.Directory.'
+        }
+
+        It 'sets per-field MissingGraphPermissions only for a real missing consent on that field' {
+            function Get-ListedPermission {
+                param($Values)
+                return @($Values | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+            }
+            function Get-GapPermission {
+                param($Gaps, [string]$Category, [string]$Section, [string]$FieldPath)
+                $field = @($Gaps.Categories.$Category.Fields | Where-Object { $_.Section -eq $Section -and $_.FieldPath -eq $FieldPath })
+                Assert-Equal @($field).Count 1 "$Section.$FieldPath is listed under $Category."
+                return @(Get-ListedPermission $field[0].MissingGraphPermissions)
+            }
+
+            $script:GraphAccessToken = $null
+            $script:MgContext = $null
+            $script:TeamsConnected = $false
+            $script:SharePointChildCollectionSucceeded = $true
+            $script:GraphProvidedScopes = @('directory.read.all')
+            $script:GraphMissingScopes = @('rolemanagement.read.directory', 'policy.read.all', 'externalconnection.read.all')
+            $script:Report = [ordered]@{
+                Errors = [System.Collections.Generic.List[object]]::new()
+                SharePointOneDrive = [ordered]@{
+                    Status = 'reported'
+                    Reason = ''
+                    ExternalSharingLevel = 'ExternalUserSharingOnly'
+                    RestrictedSearchEnabled = 'not collected'
+                }
+                ReadinessFlags = [ordered]@{
+                    RestrictedSearchEnabled = 'not collected'
+                    MfaRegisteredPercent = 90
+                }
+                SearchIndex = [ordered]@{
+                    Status = 'not collected'
+                    Reason = 'Missing Graph permission: ExternalConnection.Read.All'
+                    RestrictedSearchEnabled = 'not collected'
+                    SearchSchemaCustomization = 'not collected'
+                    ExternalConnectionsCount = 'not collected'
+                }
+                ConditionalAccess = [ordered]@{
+                    Status = 'partial'
+                    Reason = 'Missing Graph permission: Policy.Read.All. Conditional Access policy inventory and coverage signals were not collected.'
+                    TotalPolicies = 'not collected'
+                    EnabledPolicies = 'not collected'
+                }
+                Exchange = [ordered]@{
+                    Status = 'not collected'
+                    Reason = 'Exchange Online session was unavailable.'
+                    TotalMailboxes = 'not collected'
+                }
+                IdentityAccessAdvanced = [ordered]@{
+                    Status = 'partial'
+                    Reason = 'AadPremiumLicenseRequired'
+                    PimSignal = 'not collected'
+                    PhishingResistantMfaCoverage = 20
+                }
+            }
+
+            $gaps = Get-PrerequisitesAndGaps
+            $runLevel = @(Get-ListedPermission $gaps.CurrentPrerequisites.MissingGraphPermissions)
+            Assert-Equal @($runLevel).Count 3 'The run-level missing permission list is unchanged.'
+            Assert-True ($runLevel -contains 'rolemanagement.read.directory') 'The run-level list still records rolemanagement.read.directory.'
+
+            $sharePointPlaceholder = @(Get-GapPermission $gaps 'Other' 'SharePointOneDrive' 'RestrictedSearchEnabled')
+            Assert-Equal @($sharePointPlaceholder).Count 0 'SharePointOneDrive.RestrictedSearchEnabled is a placeholder, so its permission list is empty.'
+            $flagPlaceholder = @(Get-GapPermission $gaps 'Other' 'ReadinessFlags' 'RestrictedSearchEnabled')
+            Assert-Equal @($flagPlaceholder).Count 0 'ReadinessFlags.RestrictedSearchEnabled is a placeholder, so its permission list is empty.'
+
+            $searchPlaceholder = @(Get-GapPermission $gaps 'MissingGraphConsent' 'SearchIndex' 'RestrictedSearchEnabled')
+            Assert-Equal @($searchPlaceholder).Count 0 'SearchIndex.RestrictedSearchEnabled stays empty even when the section is missing a Graph consent.'
+            $schemaPlaceholder = @(Get-GapPermission $gaps 'MissingGraphConsent' 'SearchIndex' 'SearchSchemaCustomization')
+            Assert-Equal @($schemaPlaceholder).Count 0 'SearchIndex.SearchSchemaCustomization stays empty even when the section is missing a Graph consent.'
+            $connectionCount = @(Get-GapPermission $gaps 'MissingGraphConsent' 'SearchIndex' 'ExternalConnectionsCount')
+            Assert-Equal @($connectionCount).Count 1 'External connection count records the permission that field needs.'
+            Assert-Equal $connectionCount[0] 'externalconnection.read.all' 'External connection count maps to ExternalConnection.Read.All.'
+
+            $enabledPolicies = @(Get-GapPermission $gaps 'MissingGraphConsent' 'ConditionalAccess' 'EnabledPolicies')
+            Assert-Equal @($enabledPolicies).Count 1 'Conditional Access records only Policy.Read.All.'
+            Assert-Equal $enabledPolicies[0] 'policy.read.all' 'Conditional Access does not copy the global missing list.'
+
+            $mailboxes = @(Get-GapPermission $gaps 'ServiceSessionUnavailable' 'Exchange' 'TotalMailboxes')
+            Assert-Equal @($mailboxes).Count 0 'A session gap does not copy the global missing permission list.'
+
+            $pimSignal = @(Get-GapPermission $gaps 'Other' 'IdentityAccessAdvanced' 'PimSignal')
+            Assert-Equal @($pimSignal).Count 1 'A PIM field maps to RoleManagement.Read.Directory when that permission is missing.'
+            Assert-Equal $pimSignal[0] 'rolemanagement.read.directory' 'The PIM field does not list unrelated missing permissions.'
+
+            $script:GraphMissingScopes = @('reports.read.all')
+            $unrelated = Get-PrerequisitesAndGaps
+            foreach ($entry in @(
+                    @{ Category = 'Other'; Section = 'SharePointOneDrive'; Field = 'RestrictedSearchEnabled' }
+                    @{ Category = 'Other'; Section = 'ReadinessFlags'; Field = 'RestrictedSearchEnabled' }
+                    @{ Category = 'Other'; Section = 'IdentityAccessAdvanced'; Field = 'PimSignal' }
+                    @{ Category = 'MissingGraphConsent'; Section = 'ConditionalAccess'; Field = 'EnabledPolicies' }
+                    @{ Category = 'MissingGraphConsent'; Section = 'SearchIndex'; Field = 'ExternalConnectionsCount' }
+                    @{ Category = 'ServiceSessionUnavailable'; Section = 'Exchange'; Field = 'TotalMailboxes' }
+                )) {
+                $listed = @(Get-GapPermission $unrelated $entry.Category $entry.Section $entry.Field)
+                Assert-Equal @($listed).Count 0 "$($entry.Section).$($entry.Field) does not inherit an unrelated missing permission."
+            }
         }
     }
 }
